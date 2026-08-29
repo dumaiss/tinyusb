@@ -45,6 +45,14 @@ tusb_role_t _tusb_rhport_role[TUP_USBIP_CONTROLLER_NUM] = { TUSB_ROLE_INVALID };
 // Weak/Default API, can be overwritten by Application
 //--------------------------------------------------------------------
 
+// XC8 does not honour the weak attribute, so this default is compiled out for
+// that toolchain and the port must supply tusb_time_delay_ms_api() itself.
+// Matches the treatment the weak stubs in class/hid/hid_host.c already get.
+//
+// The port wants to override this anyway: the default below is only as accurate
+// as millis() is granular, and a coarse tick lets a delay finish early, which
+// breaks the reset-recovery wait that enumeration depends on.
+#if !defined(__XC8)
 TU_ATTR_WEAK void tusb_time_delay_ms_api(uint32_t ms) {
 #if CFG_TUSB_OS != OPT_OS_NONE
   osal_task_delay(ms);
@@ -54,6 +62,7 @@ TU_ATTR_WEAK void tusb_time_delay_ms_api(uint32_t ms) {
   while ((tusb_time_millis_api() - time_ms) < ms) {}
 #endif
 }
+#endif
 
 TU_ATTR_WEAK void* tusb_app_virt_to_phys(void *virt_addr) {
   return virt_addr;
@@ -262,7 +271,7 @@ bool tu_edpt_validate(tusb_desc_endpoint_t const* desc_ep, tusb_speed_t speed, b
           // HACK: while in host mode, some device incorrectly always report 512 regardless of link speed
           // overwrite descriptor to force 64
           TU_LOG1("  WARN: EP max packet size is 512 in fullspeed, force to 64\r\n");
-          tusb_desc_endpoint_t* hacked_ep = (tusb_desc_endpoint_t*) (uintptr_t) desc_ep;
+          tusb_desc_endpoint_t* hacked_ep = (tusb_desc_endpoint_t*) desc_ep;
           hacked_ep->wMaxPacketSize = tu_htole16(64);
         } else {
           TU_ASSERT(max_packet_size == 8  || max_packet_size == 16 ||

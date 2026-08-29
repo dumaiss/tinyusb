@@ -51,6 +51,7 @@ enum {
 //--------------------------------------------------------------------+
 // Weak stubs: invoked if no strong implementation is available
 //--------------------------------------------------------------------+
+#if !defined(__XC8)
 TU_ATTR_WEAK bool hcd_deinit(uint8_t rhport) {
   (void) rhport; return false;
 }
@@ -59,7 +60,12 @@ TU_ATTR_WEAK bool hcd_configure(uint8_t rhport, uint32_t cfg_id, const void* cfg
   (void) rhport; (void) cfg_id; (void) cfg_param;
   return false;
 }
+#endif
 
+// XC8 does not honour the weak attribute, so these defaults are compiled out
+// for it and the port supplies them, as it already must for tuh_mount_cb() and
+// friends above.
+#if !defined(__XC8)
 TU_ATTR_WEAK void tuh_enum_descriptor_device_cb(uint8_t daddr, const tusb_desc_device_t *desc_device) {
   (void) daddr; (void) desc_device;
 }
@@ -68,10 +74,13 @@ TU_ATTR_WEAK bool tuh_enum_descriptor_configuration_cb(uint8_t daddr, uint8_t cf
   (void) daddr; (void) cfg_index; (void) desc_config;
   return true;
 }
+#endif
 
+#if !defined(__XC8)
 TU_ATTR_WEAK void tuh_event_hook_cb(uint8_t rhport, uint32_t eventid, bool in_isr) {
   (void) rhport; (void) eventid; (void) in_isr;
 }
+#endif
 
 TU_ATTR_WEAK bool hcd_dcache_clean(const void* addr, uint32_t data_size) {
   (void) addr; (void) data_size;
@@ -88,6 +97,7 @@ TU_ATTR_WEAK bool hcd_dcache_clean_invalidate(const void* addr, uint32_t data_si
   return false;
 }
 
+#if !defined(__XC8)
 TU_ATTR_WEAK usbh_class_driver_t const* usbh_app_driver_get_cb(uint8_t* driver_count) {
   *driver_count = 0;
   return NULL;
@@ -100,6 +110,46 @@ TU_ATTR_WEAK void tuh_mount_cb(uint8_t daddr) {
 TU_ATTR_WEAK void tuh_umount_cb(uint8_t daddr) {
   (void) daddr;
 }
+#endif
+
+// Debug taps for the XC8 port.  Not upstream: these exist because this port has
+// no logging channel, so the only way to see where enumeration stops is to
+// record it where it happens.
+uint8_t usbh_xc8_ctrl_rejects = 0;
+// Downstream (behind-hub) enumeration entry.  The hub mounts and then attach
+// events repeat without process_enumeration() ever being entered, so the
+// question is whether this branch is reached, with what arguments, and what
+// hub_port_get_status() answers.
+uint8_t usbh_xc8_hubenum_calls = 0;
+uint8_t usbh_xc8_hubenum_addr = 0xff;
+uint8_t usbh_xc8_hubenum_port = 0xff;
+// FFh never reached the branch, FEh reached but hub_port==0, 0 call refused,
+// 1 call accepted.
+uint8_t usbh_xc8_hubenum_ret = 0xff;
+// The attach path defers when an enumeration is already in flight, and the
+// defer re-queues the same event -- so a stuck enumerating_daddr looks like an
+// unbounded stream of attaches.  Measure the flag rather than infer it.
+uint8_t usbh_xc8_defer_count = 0;
+uint8_t usbh_xc8_enum_complete = 0;
+uint8_t usbh_xc8_att_hub_addr = 0xff;
+uint8_t usbh_xc8_att_hub_port = 0xff;
+// Endpoint-to-driver binding.  driver->open() runs before tu_edpt_bind_driver(),
+// and hub_open() is known to clobber caller state across its nested
+// tuh_edpt_open() call.  If desc_itf or drv_len are damaged the bind walks the
+// wrong memory, ep2drv stays 0xFF, and every completion for that endpoint is
+// dropped by get_driver(0xFF) with no error anywhere.
+uint8_t  usbh_xc8_bind_calls = 0;
+uint8_t  usbh_xc8_bind_drvid = 0xff;
+uint16_t usbh_xc8_bind_drvlen = 0xffff;
+// Set when desc_itf did not survive a nested driver->open() call.
+uint8_t  usbh_xc8_itf_clobbered = 0;
+uint8_t  usbh_xc8_mountcb_calls = 0;
+// Saved as a pointer, not an integer: XC8 cannot codegen pointer<->uintptr_t
+// casts here, and a local would be just as exposed to the overlay this guards
+// against.
+static tusb_desc_interface_t const* usbh_xc8_itf_save;
+uint8_t usbh_xc8_enum_state = 0xff;
+uint8_t usbh_xc8_enum_fails = 0;
 
 //--------------------------------------------------------------------+
 // Data Structure
@@ -168,6 +218,18 @@ static OSAL_SPINLOCK_DEF(_usbh_spin, usbh_int_set);
 // Event queue: usbh_int_set() is used as mutex in OS NONE config
 OSAL_QUEUE_DEF(usbh_int_set, _usbh_qdef, CFG_TUH_TASK_QUEUE_SZ, hcd_event_t);
 static osal_queue_t _usbh_q;
+
+#if defined(__XC8)
+/* XC8 emits TinyUSB's always-inline event helpers out of line and uses a
+ * non-reentrant static-auto allocation model. Its overlay analysis can then
+ * place a helper's still-live local hcd_event_t on top of the nested queue
+ * call's arguments, corrupting the event before tu_fifo_write() copies it.
+ *
+ * This port services TinyUSB only from the foreground (there is no USB ISR),
+ * so queue submissions cannot overlap. Copying to dedicated storage at the
+ * queue boundary gives the event a lifetime XC8 cannot overlay. */
+static hcd_event_t _xc8_queue_event;
+#endif
 
 // Control transfers: since most controllers do not support multiple control transfers
 // on multiple devices concurrently and control transfers are not used much except for
@@ -326,6 +388,10 @@ TU_ATTR_ALWAYS_INLINE static inline bool is_hub_addr(uint8_t daddr) {
 }
 
 TU_ATTR_ALWAYS_INLINE static inline bool queue_event(hcd_event_t const * event, bool in_isr) {
+#if defined(__XC8)
+  _xc8_queue_event = *event;
+  event = &_xc8_queue_event;
+#endif
   TU_ASSERT(osal_queue_send(_usbh_q, event, in_isr));
   tuh_event_hook_cb(event->rhport, event->event_id, in_isr);
   return true;
@@ -605,6 +671,10 @@ void tuh_task_ext(uint32_t timeout_ms, bool in_isr) {
 
     switch (event.event_id) {
       case HCD_EVENT_DEVICE_ATTACH:
+#if defined(__XC8)
+        usbh_xc8_att_hub_addr = event.connection.hub_addr;
+        usbh_xc8_att_hub_port = event.connection.hub_port;
+#endif
         // due to the shared control buffer, we must fully complete enumerating one device first.
         // TODO better to have an separated queue for newly attached devices
         if (_usbh_data.enumerating_daddr == TUSB_INDEX_INVALID_8) {
@@ -614,6 +684,9 @@ void tuh_task_ext(uint32_t timeout_ms, bool in_isr) {
           enum_new_device(&event);
         } else {
           // currently enumerating another device
+#if defined(__XC8)
+          if (usbh_xc8_defer_count != 0xff) { usbh_xc8_defer_count++; }
+#endif
           TU_LOG_USBH("[%u:] USBH Defer Attach until current enumeration complete\r\n", event.rhport);
           const bool is_empty = osal_queue_empty(_usbh_q);
           queue_event(&event, in_isr);
@@ -716,10 +789,12 @@ void tuh_task_ext(uint32_t timeout_ms, bool in_isr) {
 // Control transfer
 //--------------------------------------------------------------------+
 
+#if !defined(__XC8)
 static void _control_blocking_complete_cb(tuh_xfer_t* xfer) {
   // update result
   *((xfer_result_t*) xfer->user_data) = xfer->result;
 }
+#endif
 
 // TODO timeout_ms is not supported yet
 bool tuh_control_xfer (tuh_xfer_t* xfer) {
@@ -754,6 +829,16 @@ bool tuh_control_xfer (tuh_xfer_t* xfer) {
   if (xfer->complete_cb != NULL) {
     TU_ASSERT(usbh_setup_send(daddr, (uint8_t const *) &_usbh_epbuf.request));
   }else {
+#if defined(__XC8)
+    // This port deliberately uses the asynchronous control-transfer API.
+    // XC8 cannot take the address of the reentrant local used below.
+    // Counted so a caller that reaches here is visible: the transfer silently
+    // does nothing, which is otherwise indistinguishable from a device that
+    // never answered.
+    usbh_xc8_ctrl_rejects++;
+    ctrl_info->stage = CONTROL_STAGE_IDLE;
+    return false;
+#else
     // blocking if complete callback is not provided
     // change callback to internal blocking, and result as user argument
     volatile xfer_result_t result = XFER_RESULT_INVALID;
@@ -779,6 +864,7 @@ bool tuh_control_xfer (tuh_xfer_t* xfer) {
     }
     xfer->result     = result;
     xfer->actual_len = ctrl_info->actual_len;
+#endif
   }
 
   return true;
@@ -1470,9 +1556,27 @@ static bool enum_new_device(hcd_event_t* event) {
   #if CFG_TUH_HUB
   else {
     // connected via hub
+#if defined(__XC8)
+    if (usbh_xc8_hubenum_calls != 0xff) { usbh_xc8_hubenum_calls++; }
+    usbh_xc8_hubenum_addr = dev0_bus->hub_addr;
+    usbh_xc8_hubenum_port = dev0_bus->hub_port;
+    usbh_xc8_hubenum_ret = 0xfe;   // reached; not yet past the port check
+#endif
     TU_VERIFY(dev0_bus->hub_port != 0);
+#if defined(__XC8)
+    {
+      // Split out so the return value can be recorded before TU_ASSERT
+      // swallows it; a false here aborts before the state machine is entered
+      // and is indistinguishable from "never attempted" otherwise.
+      bool hub_ok = hub_port_get_status(dev0_bus->hub_addr, dev0_bus->hub_port, NULL,
+                                        process_enumeration, ENUM_HUB_RERSET);
+      usbh_xc8_hubenum_ret = hub_ok ? 1u : 0u;
+      TU_ASSERT(hub_ok);
+    }
+#else
     TU_ASSERT(hub_port_get_status(dev0_bus->hub_addr, dev0_bus->hub_port, NULL,
                                   process_enumeration, ENUM_HUB_RERSET));
+#endif
   }
   #endif // hub
 
@@ -1481,6 +1585,10 @@ static bool enum_new_device(hcd_event_t* event) {
 
 // process device enumeration
 static void process_enumeration(tuh_xfer_t* xfer) {
+  usbh_xc8_enum_state = (uint8_t) xfer->user_data;
+  if (XFER_RESULT_FAILED == xfer->result && usbh_xc8_enum_fails != 0xff) {
+    usbh_xc8_enum_fails++;
+  }
   // Retry a few times while enumerating since device can be unstable when starting up
   static uint8_t failed_count = 0;
   if (XFER_RESULT_FAILED == xfer->result) {
@@ -1865,9 +1973,27 @@ static bool enum_parse_configuration_desc(uint8_t dev_addr, tusb_desc_configurat
     TU_ASSERT(drv_len >= sizeof(tusb_desc_interface_t));
 
     // Find driver for this interface
+#if defined(__XC8)
+    // desc_itf must survive driver->open().  XC8 overlays this function's
+    // still-live locals with the nested call's argument area -- the same defect
+    // as hub_open()'s dev_addr at level 40 -- and hub_open() is one of the
+    // drivers called here.  A damaged pointer makes tu_edpt_bind_driver() walk
+    // memory containing no endpoint descriptor, so ep2drv is silently never
+    // written and every completion for that endpoint is later discarded by
+    // get_driver(0xFF).  Restored after every open, because a failing driver
+    // can damage it just as easily as the succeeding one.
+    usbh_xc8_itf_save = desc_itf;
+#endif
     for (uint8_t drv_id = 0; drv_id < TOTAL_DRIVER_COUNT; drv_id++) {
       usbh_class_driver_t const * driver = get_driver(drv_id);
-      if (driver && driver->open(dev->bus_info.rhport, dev_addr, desc_itf, drv_len) ) {
+      bool xc8_opened = (driver && driver->open(dev->bus_info.rhport, dev_addr, desc_itf, drv_len));
+#if defined(__XC8)
+      if (desc_itf != usbh_xc8_itf_save) {
+        usbh_xc8_itf_clobbered = 1;      // observed
+        desc_itf = usbh_xc8_itf_save;    // repaired
+      }
+#endif
+      if (xc8_opened) {
         // open successfully
         TU_LOG_USBH("  %s opened\r\n", driver->name);
 
@@ -1881,7 +2007,41 @@ static bool enum_parse_configuration_desc(uint8_t dev_addr, tusb_desc_configurat
         }
 
         // bind all endpoints to found driver
+#if defined(__XC8)
+        if (usbh_xc8_bind_calls != 0xff) { usbh_xc8_bind_calls++; }
+        usbh_xc8_bind_drvid = drv_id;
+        usbh_xc8_bind_drvlen = drv_len;
+#endif
+#if defined(__XC8)
+        // Bind inline rather than through tu_edpt_bind_driver().
+        //
+        // Passing (array, pointer, length, id) into a nested call is exactly
+        // the shape XC8 has corrupted four times in this port.  Here the
+        // caller's values are all verified good -- desc_itf survives
+        // driver->open(), drv_len is 16 (9 + 7 for a hub interface), drv_id is
+        // valid -- and the callee still writes neither ep2drv[1][IN] nor
+        // [1][OUT].  Rather than instrument a fifth argument, remove the call.
+        //
+        // The descriptor helpers are open-coded too: tu_desc_type(),
+        // tu_desc_next(), tu_edpt_number() and tu_edpt_dir() are all
+        // TU_ATTR_ALWAYS_INLINE static inline, which this toolchain emits out
+        // of line, so each is another opportunity for the same defect.
+        // bLength is at offset 0, bDescriptorType at 1, bEndpointAddress at 2.
+        {
+          uint8_t const* bp = (uint8_t const*) desc_itf;
+          uint8_t const* bend = bp + drv_len;
+          while (bp < bend) {
+            if (TUSB_DESC_ENDPOINT == bp[1]) {
+              uint8_t const ea = bp[2];
+              dev->ep2drv[ea & 0x0fu][(ea & 0x80u) ? 1u : 0u] = drv_id;
+            }
+            if (bp[0] == 0u) { break; }   // malformed: never spin
+            bp += bp[0];
+          }
+        }
+#else
         tu_edpt_bind_driver(dev->ep2drv, desc_itf, drv_len, drv_id);
+#endif
 
         break; // exit driver find loop
       }
@@ -1923,12 +2083,32 @@ void usbh_driver_set_config_complete(uint8_t dev_addr, uint8_t itf_num) {
       TU_LOG_USBH("HUB address = %u is mounted\r\n", dev_addr);
     }else {
       // Invoke callback if available
+#if defined(__XC8)
+      if (usbh_xc8_mountcb_calls != 0xff) { usbh_xc8_mountcb_calls++; }
+#endif
       tuh_mount_cb(dev_addr);
     }
   }
 }
 
+#if defined(__XC8)
+// Live read of the endpoint-to-driver map.  FEh = no such device.
+uint8_t usbh_xc8_get_ep2drv(uint8_t daddr, uint8_t epnum, uint8_t dir) {
+  usbh_device_t* dev = get_device(daddr);
+  if (dev == NULL) { return 0xfeu; }
+  return dev->ep2drv[epnum][dir];
+}
+
+// Live read of the flag that gates every new attach.
+uint8_t usbh_xc8_get_enumerating(void) {
+  return _usbh_data.enumerating_daddr;
+}
+#endif
+
 static void enum_full_complete(void) {
+#if defined(__XC8)
+  if (usbh_xc8_enum_complete != 0xff) { usbh_xc8_enum_complete++; }
+#endif
   // mark enumeration as complete
   _usbh_data.enumerating_daddr = TUSB_INDEX_INVALID_8;
 

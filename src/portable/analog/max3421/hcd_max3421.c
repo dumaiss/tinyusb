@@ -171,6 +171,10 @@ enum {
   MAX_NAK_DEFAULT = 1 // Number of NAK per endpoint per usb frame to save CPU/SPI bus usage
 };
 
+// Bound oscillator start-up so an electrically present but failed controller
+// cannot wedge the entire foreground firmware during boot.
+#define MAX3421_OSCOK_POLL_MAX 60000u
+
 enum {
   EP_STATE_IDLE        = 0,
   EP_STATE_COMPLETE    = 1,
@@ -200,11 +204,19 @@ typedef struct {
     uint8_t hxfr;
   };
 
+#if defined(__XC8)
+  // XC8 cannot use uint16_t as a bit-field base.  These fields are internal;
+  // keeping their full values preserves behavior at the same structure size.
+  uint8_t state;
+  uint8_t data_toggle;
+  uint16_t packet_size;
+#else
   struct TU_ATTR_PACKED {
     uint8_t state        : 4;
     uint8_t data_toggle  : 1;
     uint16_t packet_size : 11;
   };
+#endif
 
   uint16_t total_len;
   uint16_t xferred_len;
@@ -255,6 +267,38 @@ static tuh_configure_max3421_t _tuh_cfg = {
 //--------------------------------------------------------------------+
 // SPI Commands and Helper
 //--------------------------------------------------------------------+
+
+// Debug taps for the XC8 port (not upstream).  This port has no logging
+// channel, so the only way to see the controller's behaviour is to count it.
+uint8_t usbh_xc8_hxfrdn = 0;    // HXFRDN seen by the interrupt handler
+uint8_t usbh_xc8_xferdone = 0;  // handle_xfer_done() entered
+uint8_t usbh_xc8_epnull = 0;    // ...and bailed because find_opened_ep() failed
+uint8_t usbh_xc8_lasthrsl = 0xff;
+uint8_t usbh_xc8_setups = 0;    // hcd_setup_send() calls (transfers started)
+// Endpoint table exhaustion.  hcd_edpt_open() returns false when allocate_ep()
+// finds no free slot, which presents far downstream as "the endpoint is not in
+// the table" with no error anywhere in between.
+uint8_t usbh_xc8_ep_alloc_fail = 0;
+// Submissions addressed to the keyboard (address 1), as opposed to the hub.
+uint8_t usbh_xc8_kbd_submits = 0;
+uint8_t usbh_xc8_submit_daddr = 0xff;
+uint8_t usbh_xc8_submit_ep = 0xff;
+uint8_t usbh_xc8_last_setup[8] = { 0xff, 0xff, 0xff, 0xff,
+                                   0xff, 0xff, 0xff, 0xff };
+
+// Snapshot of the state handle_xfer_done() decided on, captured at the branch.
+// Static reading of that code says a SETUP must complete; it does not, so the
+// values it is actually working from need to be seen rather than deduced.
+uint8_t  usbh_xc8_d_hxfr = 0;
+uint8_t  usbh_xc8_d_epdir = 0xff;
+uint8_t  usbh_xc8_d_peraddr = 0xff;
+uint8_t  usbh_xc8_d_epnum = 0xff;
+uint8_t  usbh_xc8_d_pktsize = 0;
+uint16_t usbh_xc8_d_total = 0;
+uint16_t usbh_xc8_d_xferred = 0;
+uint8_t  usbh_xc8_d_epstate = 0xff;
+uint8_t  usbh_xc8_d_branch = 0;  // 1 complete(OUT) 2 xact_out 3 retry(IN) 4 complete(IN)
+uint8_t  usbh_xc8_d_xactlen = 0xff;
 
 #define reg_read  tuh_max3421_reg_read
 #define reg_write tuh_max3421_reg_write
@@ -476,6 +520,7 @@ bool hcd_configure(uint8_t rhport, uint32_t cfg_id, const void* cfg_param) {
 // Initialize controller to host mode
 bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   (void) rh_init;
+  uint16_t osc_guard;
 
   tuh_max3421_int_api(rhport, false);
 
@@ -504,8 +549,9 @@ bool hcd_init(uint8_t rhport, const tusb_rhport_init_t* rh_init) {
   // reset
   reg_write(rhport, USBCTL_ADDR, USBCTL_CHIPRES, false);
   reg_write(rhport, USBCTL_ADDR, 0, false);
+  osc_guard = MAX3421_OSCOK_POLL_MAX;
   while( !(reg_read(rhport, USBIRQ_ADDR, false) & USBIRQ_OSCOK_IRQ) ) {
-    // wait for oscillator to stabilize
+    TU_ASSERT(--osc_guard != 0u, false);
   }
 
   // Mode: Host and DP/DM pull down
@@ -605,8 +651,28 @@ void hcd_device_close(uint8_t rhport, uint8_t dev_addr) {
 bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, tusb_desc_endpoint_t const * ep_desc) {
   (void) rhport;
 
+#if defined(__XC8)
+  // Read the descriptor by offset instead of through tu_edpt_number(),
+  // tu_edpt_dir(), tu_edpt_packet_size() and the bmAttributes bitfield.  Those
+  // are TU_ATTR_ALWAYS_INLINE static inline, which this toolchain emits out of
+  // line, and this function has already been caught misreading this descriptor
+  // once: it set the ISO bit on the hub's interrupt endpoint (HXFR = 0x41).
+  // When it gets ep_num or the direction wrong instead, the endpoint is
+  // registered under a key find_opened_ep() cannot match, hcd_edpt_xfer()
+  // fails its TU_VERIFY silently, and the transfer never happens.  That is the
+  // intermittent no-keyboard boot.
+  //
+  // tusb_desc_endpoint_t: bLength 0, bDescriptorType 1, bEndpointAddress 2,
+  // bmAttributes 3, wMaxPacketSize 4..5 (LE), bInterval 6.
+  uint8_t const* const epd = (uint8_t const*) ep_desc;
+  uint8_t const ep_num = (uint8_t) (epd[2] & 0x0fu);
+  uint8_t const ep_dir = (uint8_t) ((epd[2] & 0x80u) ? TUSB_DIR_IN : TUSB_DIR_OUT);
+  uint8_t const ep_xfer = (uint8_t) (epd[3] & 0x03u);
+  uint16_t const ep_mps = (uint16_t) (((uint16_t) epd[4] | ((uint16_t) epd[5] << 8)) & 0x7ffu);
+#else
   uint8_t const ep_num = tu_edpt_number(ep_desc->bEndpointAddress);
   tusb_dir_t const ep_dir = tu_edpt_dir(ep_desc->bEndpointAddress);
+#endif
 
   max3421_ep_t * ep;
   if (daddr == 0 && ep_num == 0) {
@@ -616,14 +682,25 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t daddr, tusb_desc_endpoint_t const * e
       return true; // already opened
     }
     ep = allocate_ep();
+#if defined(__XC8)
+    if (ep == NULL && usbh_xc8_ep_alloc_fail != 0xff) { usbh_xc8_ep_alloc_fail++; }
+#endif
     TU_ASSERT(ep);
     ep->daddr = daddr;
     ep->hxfr_bm.ep_num = (uint8_t) (ep_num & 0x0f);
     ep->hxfr_bm.is_out = (ep_dir == TUSB_DIR_OUT) ? 1 : 0;
+#if defined(__XC8)
+    ep->hxfr_bm.is_iso = (TUSB_XFER_ISOCHRONOUS == ep_xfer) ? 1 : 0;
+#else
     ep->hxfr_bm.is_iso = (TUSB_XFER_ISOCHRONOUS == ep_desc->bmAttributes.xfer) ? 1 : 0;
+#endif
   }
 
+#if defined(__XC8)
+  ep->packet_size = ep_mps;
+#else
   ep->packet_size = (uint16_t) (tu_edpt_packet_size(ep_desc) & 0x7ff);
+#endif
 
   return true;
 }
@@ -728,9 +805,58 @@ static void xact_generic(uint8_t rhport, max3421_ep_t *ep, bool switch_ep, bool 
 }
 
 // Submit a transfer, when complete hcd_event_xfer_complete() must be invoked
+#if defined(__XC8)
+// Live reads for the stall diagnosis.  hcd_edpt_xfer() leaves a transfer at
+// EP_STATE_ATTEMPT_1 when busy_lock is held, and the FRAME retry only rescues
+// endpoints whose state is STRICTLY GREATER than ATTEMPT_1 -- so such a
+// transfer is stranded with no owner.  These report whether that has happened.
+// How many endpoint slots are in use (slot 0 is reserved for address 0).
+uint8_t usbh_xc8_get_ep_used(void) {
+  uint8_t used = 0;
+  for (size_t i = 1; i < CFG_TUH_MAX3421_ENDPOINT_TOTAL; i++) {
+    if (_hcd_data.ep[i].daddr != 0) { used++; }
+  }
+  return used;
+}
+
+uint8_t usbh_xc8_get_ep_total(void) {
+  return (uint8_t) CFG_TUH_MAX3421_ENDPOINT_TOTAL;
+}
+
+uint8_t usbh_xc8_get_busy_lock(void) {
+  return _hcd_data.busy_lock ? 1u : 0u;
+}
+
+uint8_t usbh_xc8_get_ep_state(uint8_t daddr, uint8_t ep_num, uint8_t dir) {
+  max3421_ep_t* ep = find_opened_ep(daddr, ep_num, dir);
+  return ep ? ep->state : 0xffu;
+}
+
+uint8_t usbh_xc8_get_ep_pktsize(uint8_t daddr, uint8_t ep_num, uint8_t dir) {
+  max3421_ep_t* ep = find_opened_ep(daddr, ep_num, dir);
+  return ep ? (uint8_t) ep->packet_size : 0xffu;
+}
+#endif
+
 bool hcd_edpt_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr, uint8_t * buffer, uint16_t buflen) {
+  usbh_xc8_submit_daddr = daddr;
+  usbh_xc8_submit_ep = ep_addr;
+  // Only the interrupt endpoint: counting every transfer to address 1 also
+  // counts enumeration control traffic, which made 26 look like activity when
+  // the interrupt endpoint may never have been submitted at all.
+  if (daddr == 1u && ep_addr == 0x81u && usbh_xc8_kbd_submits != 0xffu) {
+    usbh_xc8_kbd_submits++;
+  }
+
+#if defined(__XC8)
+  // Same derivation as hcd_edpt_open(), open-coded so the key used to look an
+  // endpoint up cannot disagree with the key it was stored under.
+  const uint8_t ep_num = (uint8_t) (ep_addr & 0x0fu);
+  const uint8_t ep_dir = (uint8_t) ((ep_addr & 0x80u) ? TUSB_DIR_IN : TUSB_DIR_OUT);
+#else
   const uint8_t ep_num = tu_edpt_number(ep_addr);
   const uint8_t ep_dir = (uint8_t) tu_edpt_dir(ep_addr);
+#endif
   max3421_ep_t* ep = find_opened_ep(daddr, ep_num, ep_dir);
   TU_VERIFY(ep);
 
@@ -780,6 +906,10 @@ bool hcd_edpt_abort_xfer(uint8_t rhport, uint8_t daddr, uint8_t ep_addr) {
 
 // Submit a special transfer to send 8-byte Setup Packet, when complete hcd_event_xfer_complete() must be invoked
 bool hcd_setup_send(uint8_t rhport, uint8_t daddr, uint8_t const setup_packet[8]) {
+  for (uint8_t i = 0; i < 8; i++) {
+    usbh_xc8_last_setup[i] = setup_packet[i];
+  }
+  if (usbh_xc8_setups != 0x0f) { usbh_xc8_setups++; }
   (void) rhport;
 
   max3421_ep_t* ep = find_opened_ep(daddr, 0, 0);
@@ -787,7 +917,10 @@ bool hcd_setup_send(uint8_t rhport, uint8_t daddr, uint8_t const setup_packet[8]
 
   ep->hxfr_bm.is_out = 1;
   ep->hxfr_bm.is_setup = 1;
-  ep->buf = (uint8_t*)(uintptr_t) setup_packet;
+  // The (uintptr_t) hop only silences a const warning, and XC8 cannot codegen a
+  // pointer->integer->pointer cast under -mstack=software.  Direct cast is
+  // equivalent.
+  ep->buf = (uint8_t*) setup_packet;
   ep->total_len = 8;
   ep->xferred_len = 0;
   ep->state = EP_STATE_ATTEMPT_1;
@@ -900,7 +1033,21 @@ static void handle_xfer_done(uint8_t rhport, bool in_isr) {
   const uint8_t hxfr_type = _hcd_data.hxfr & 0xf0;
   const uint8_t ep_dir = ((hxfr_type & HXFR_SETUP) || (hxfr_type & HXFR_OUT_NIN)) ? 0 : 1;
 
+  if (usbh_xc8_xferdone != 0xff) { usbh_xc8_xferdone++; }
+  usbh_xc8_lasthrsl = hrsl;
+  usbh_xc8_d_hxfr = _hcd_data.hxfr;
+  usbh_xc8_d_epdir = ep_dir;
+  usbh_xc8_d_peraddr = _hcd_data.peraddr;
+  usbh_xc8_d_epnum = ep_num;
+
   max3421_ep_t *ep = find_opened_ep(_hcd_data.peraddr, ep_num, ep_dir);
+  if (ep != NULL) {
+    usbh_xc8_d_pktsize = (uint8_t) ep->packet_size;
+    usbh_xc8_d_total   = ep->total_len;
+    usbh_xc8_d_xferred = ep->xferred_len;
+    usbh_xc8_d_epstate = ep->state;
+  }
+  if (ep == NULL && usbh_xc8_epnull != 0xff) { usbh_xc8_epnull++; }
   TU_VERIFY(ep, );
 
   xfer_result_t xfer_result;
@@ -967,8 +1114,10 @@ static void handle_xfer_done(uint8_t rhport, bool in_isr) {
 
     // short packet or all bytes transferred
     if (ep->state == EP_STATE_COMPLETE) {
+      usbh_xc8_d_branch = 4;
       xfer_complete_isr(rhport, ep, xfer_result, hrsl, in_isr);
     }else {
+      usbh_xc8_d_branch = 3;
       hxfr_write(rhport, _hcd_data.hxfr, in_isr); // more to transfer
     }
   } else {
@@ -991,9 +1140,16 @@ static void handle_xfer_done(uint8_t rhport, bool in_isr) {
     ep->xferred_len += xact_len;
     ep->buf += xact_len;
 
+    usbh_xc8_d_xactlen = xact_len;
+    usbh_xc8_d_total   = ep->total_len;
+    usbh_xc8_d_xferred = ep->xferred_len;
+    usbh_xc8_d_pktsize = (uint8_t) ep->packet_size;
+
     if (xact_len < ep->packet_size || ep->xferred_len >= ep->total_len) {
+      usbh_xc8_d_branch = 1;
       xfer_complete_isr(rhport, ep, xfer_result, hrsl, in_isr);
     } else {
+      usbh_xc8_d_branch = 2;
       xact_out(rhport, ep, false, in_isr); // more to transfer
     }
   }
@@ -1090,6 +1246,7 @@ void hcd_int_handler(uint8_t rhport, bool in_isr) {
     }
 
     if (hirq & HIRQ_HXFRDN_IRQ) {
+      if (usbh_xc8_hxfrdn != 0xff) { usbh_xc8_hxfrdn++; }
       hirq_write(rhport, HIRQ_HXFRDN_IRQ, in_isr);
       handle_xfer_done(rhport, in_isr);
     }

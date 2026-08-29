@@ -118,6 +118,19 @@ typedef struct TU_ATTR_PACKED {
 TU_VERIFY_STATIC(sizeof(hub_characteristics_t) == 2, "size is not correct");
 
 // data in response of HUB_REQUEST_GET_STATUS, wIndex = 0 (hub)
+#if defined(__XC8)
+typedef struct {
+  union {
+    struct TU_ATTR_PACKED {
+      uint8_t local_power_source : 1;
+      uint8_t over_current       : 1;
+      uint8_t                    : 6;
+      uint8_t                    : 8;
+    };
+    uint16_t value;
+  } status, change;
+} hub_status_response_t;
+#else
 typedef struct {
   union{
     struct TU_ATTR_PACKED {
@@ -129,9 +142,31 @@ typedef struct {
     uint16_t value;
   } status, change;
 } hub_status_response_t;
+#endif
 TU_VERIFY_STATIC( sizeof(hub_status_response_t) == 4, "size is not correct");
 
 // data in response of HUB_REQUEST_GET_STATUS, wIndex = Port num
+#if defined(__XC8)
+typedef struct {
+  union TU_ATTR_PACKED {
+    struct TU_ATTR_PACKED {
+      uint8_t connection             : 1;
+      uint8_t port_enable            : 1;
+      uint8_t suspend                : 1;
+      uint8_t over_current           : 1;
+      uint8_t reset                  : 1;
+      uint8_t rsv5_7                 : 3;
+      uint8_t port_power             : 1;
+      uint8_t low_speed              : 1;
+      uint8_t high_speed             : 1;
+      uint8_t port_test_mode         : 1;
+      uint8_t port_indicator_control : 1;
+      uint8_t TU_RESERVED            : 3;
+    };
+    uint16_t value;
+  } status, change;
+} hub_port_status_response_t;
+#else
 typedef struct {
   union TU_ATTR_PACKED {
     struct TU_ATTR_PACKED {
@@ -155,6 +190,7 @@ typedef struct {
     uint16_t value;
   } status, change;
 } hub_port_status_response_t;
+#endif
 TU_VERIFY_STATIC( sizeof(hub_port_status_response_t) == 4, "size is not correct");
 
 //--------------------------------------------------------------------+

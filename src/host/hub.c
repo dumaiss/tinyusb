@@ -61,6 +61,53 @@ static tuh_xfer_cb_t user_complete_cb = NULL;
 static hub_interface_t hub_itfs[CFG_TUH_HUB];
 CFG_TUH_MEM_SECTION static hub_epbuf_t hub_epbufs[CFG_TUH_HUB];
 
+#if defined(__XC8)
+// XC8 overlays hub_open()'s still-live desc_ep pointer with the nested
+// tuh_edpt_open() argument area.  Preserve the byte needed after that call in
+// initialized, dedicated storage; USB host service is foreground-only here.
+// This byte is also exported as the descriptor-side bring-up breadcrumb.
+uint8_t usbh_xc8_hub_open_ep = 0xff;
+// hub_open()'s dev_addr does not survive the nested tuh_edpt_open() call; see
+// the restore in hub_open() for what that costs.
+uint8_t usbh_xc8_hub_open_daddr = 0xff;
+// The status poll ran once and the endpoint is IDLE, so the re-arm never
+// happened.  hub_xfer_cb() re-arms on every path, so the question is whether it
+// is being reached at all -- i.e. whether the completion is dispatched to this
+// driver.
+uint8_t usbh_xc8_hub_cb_calls = 0;
+uint8_t usbh_xc8_hub_status_change = 0xff;
+uint8_t usbh_xc8_hub_arm_calls = 0;
+uint8_t usbh_xc8_hub_status_ep_before = 0xff;
+uint8_t usbh_xc8_hub_state_after_open = 0xff;
+enum {
+  HUB_TRACE_INIT_CALLS = 0,
+  HUB_TRACE_CLOSE_CALLS,
+  HUB_TRACE_OPEN_DADDR_ENTRY,
+  HUB_TRACE_OPEN_DADDR_POST,
+  HUB_TRACE_OPEN_PTR_LO,
+  HUB_TRACE_OPEN_PTR_HI,
+  HUB_TRACE_PARSED_EP,
+  HUB_TRACE_AFTER_OPEN,
+  HUB_TRACE_SET_CONFIG,
+  HUB_TRACE_DESC_BEFORE,
+  HUB_TRACE_DESC_AFTER,
+  HUB_TRACE_PORT1,
+  HUB_TRACE_PORT2,
+  HUB_TRACE_PORT3,
+  HUB_TRACE_PORT4,
+  HUB_TRACE_PRECLAIM,
+  HUB_TRACE_RAW,
+  HUB_TRACE_LAST_CLOSE = HUB_TRACE_RAW + sizeof(hub_interface_t),
+  HUB_TRACE_COUNT
+};
+uint8_t usbh_xc8_hub_trace[HUB_TRACE_COUNT] = {
+  0x00, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+  0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+  0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+  0xff
+};
+#endif
+
 
 TU_ATTR_ALWAYS_INLINE static inline hub_interface_t* get_hub_itf(uint8_t daddr) {
   return &hub_itfs[daddr-1-CFG_TUH_DEVICE_MAX];
@@ -210,6 +257,11 @@ bool hub_port_get_status_local(uint8_t hub_addr, uint8_t hub_port, hub_port_stat
 // CLASS-USBH API (don't require to verify parameters)
 //--------------------------------------------------------------------+
 bool hub_init(void) {
+#if defined(__XC8)
+  if (usbh_xc8_hub_trace[HUB_TRACE_INIT_CALLS] != 0xff) {
+    usbh_xc8_hub_trace[HUB_TRACE_INIT_CALLS]++;
+  }
+#endif
   tu_memclr(hub_itfs, sizeof(hub_itfs));
   return true;
 }
@@ -220,6 +272,10 @@ bool hub_deinit(void) {
 
 bool hub_open(uint8_t rhport, uint8_t dev_addr, tusb_desc_interface_t const *itf_desc, uint16_t max_len) {
   (void) rhport;
+
+#if defined(__XC8)
+  usbh_xc8_hub_trace[HUB_TRACE_OPEN_DADDR_ENTRY] = dev_addr;
+#endif
 
   TU_VERIFY(TUSB_CLASS_HUB == itf_desc->bInterfaceClass &&
             0              == itf_desc->bInterfaceSubClass);
@@ -232,17 +288,51 @@ bool hub_open(uint8_t rhport, uint8_t dev_addr, tusb_desc_interface_t const *itf
   tusb_desc_endpoint_t const *desc_ep = (tusb_desc_endpoint_t const *) tu_desc_next(itf_desc);
   TU_ASSERT(TUSB_DESC_ENDPOINT  == desc_ep->bDescriptorType &&
             TUSB_XFER_INTERRUPT == desc_ep->bmAttributes.xfer, 0);
+#if defined(__XC8)
+  usbh_xc8_hub_open_ep = desc_ep->bEndpointAddress;
+  usbh_xc8_hub_trace[HUB_TRACE_PARSED_EP] = desc_ep->bEndpointAddress;
+  usbh_xc8_hub_open_daddr = dev_addr;
+#endif
   TU_ASSERT(tuh_edpt_open(dev_addr, desc_ep));
 
+#if defined(__XC8)
+  // XC8 overlays this function's still-live dev_addr with the argument area of
+  // the nested tuh_edpt_open() call, so the parameter reads back as 0.  With
+  // CFG_TUH_DEVICE_MAX = 2 that makes get_hub_itf() index hub_itfs[-3] and
+  // store the endpoint 24 bytes BEFORE the array -- which is why the endpoint
+  // read back correctly here and was zero everywhere afterwards: two different
+  // objects.  Record the damaged value first so this stays a measurement, then
+  // repair from dedicated storage.  USB host service is foreground-only on this
+  // port, so one static is sufficient.
+  usbh_xc8_hub_trace[HUB_TRACE_OPEN_DADDR_POST] = dev_addr;
+  dev_addr = usbh_xc8_hub_open_daddr;
+#endif
+
   hub_interface_t* p_hub = get_hub_itf(dev_addr);
+#if defined(__XC8)
+  usbh_xc8_hub_trace[HUB_TRACE_OPEN_PTR_LO] = (uint8_t)((uintptr_t)p_hub & 0xffu);
+  usbh_xc8_hub_trace[HUB_TRACE_OPEN_PTR_HI] = (uint8_t)((uintptr_t)p_hub >> 8);
+#endif
   p_hub->itf_num = itf_desc->bInterfaceNumber;
+#if defined(__XC8)
+  p_hub->ep_in = usbh_xc8_hub_open_ep;
+  usbh_xc8_hub_state_after_open = p_hub->ep_in;
+  usbh_xc8_hub_trace[HUB_TRACE_AFTER_OPEN] = p_hub->ep_in;
+#else
   p_hub->ep_in   = desc_ep->bEndpointAddress;
+#endif
 
   return true;
 }
 
 void hub_close(uint8_t dev_addr) {
   TU_VERIFY(dev_addr > CFG_TUH_DEVICE_MAX, );
+#if defined(__XC8)
+  if (usbh_xc8_hub_trace[HUB_TRACE_CLOSE_CALLS] != 0xff) {
+    usbh_xc8_hub_trace[HUB_TRACE_CLOSE_CALLS]++;
+  }
+  usbh_xc8_hub_trace[HUB_TRACE_LAST_CLOSE] = dev_addr;
+#endif
   hub_interface_t* p_hub = get_hub_itf(dev_addr);
 
   if (p_hub->ep_in) {
@@ -252,9 +342,19 @@ void hub_close(uint8_t dev_addr) {
 }
 
 bool hub_edpt_status_xfer(uint8_t daddr) {
+#if defined(__XC8)
+  if (usbh_xc8_hub_arm_calls != 0xff) { usbh_xc8_hub_arm_calls++; }
+#endif
   hub_interface_t* p_hub = get_hub_itf(daddr);
   hub_epbuf_t* p_epbuf = get_hub_epbuf(daddr);
 
+#if defined(__XC8)
+  usbh_xc8_hub_status_ep_before = p_hub->ep_in;
+  usbh_xc8_hub_trace[HUB_TRACE_PRECLAIM] = p_hub->ep_in;
+  for (uint8_t i = 0; i < sizeof(hub_interface_t); i++) {
+    usbh_xc8_hub_trace[HUB_TRACE_RAW + i] = ((uint8_t const*)p_hub)[i];
+  }
+#endif
   TU_VERIFY(usbh_edpt_claim(daddr, p_hub->ep_in));
   if (!usbh_edpt_xfer(daddr, p_hub->ep_in, p_epbuf->status_change, 1)) {
     usbh_edpt_release(daddr, p_hub->ep_in);
@@ -272,6 +372,9 @@ static void config_port_power_complete (tuh_xfer_t* xfer);
 
 bool hub_set_config(uint8_t daddr, uint8_t itf_num) {
   hub_interface_t* p_hub = get_hub_itf(daddr);
+#if defined(__XC8)
+  usbh_xc8_hub_trace[HUB_TRACE_SET_CONFIG] = p_hub->ep_in;
+#endif
   TU_ASSERT(itf_num == p_hub->itf_num);
   hub_epbuf_t* p_epbuf = get_hub_epbuf(daddr);
 
@@ -308,10 +411,17 @@ static void config_set_port_power (tuh_xfer_t* xfer) {
   hub_interface_t* p_hub = get_hub_itf(daddr);
   hub_epbuf_t* p_epbuf = get_hub_epbuf(daddr);
 
+#if defined(__XC8)
+  usbh_xc8_hub_trace[HUB_TRACE_DESC_BEFORE] = p_hub->ep_in;
+#endif
+
   // only use number of ports in hub descriptor
   hub_desc_cs_t const* desc_hub = (hub_desc_cs_t const*) p_epbuf->ctrl_buf;
   p_hub->bNbrPorts = desc_hub->bNbrPorts;
   p_hub->bPwrOn2PwrGood_2ms = desc_hub->bPwrOn2PwrGood;
+#if defined(__XC8)
+  usbh_xc8_hub_trace[HUB_TRACE_DESC_AFTER] = p_hub->ep_in;
+#endif
 
   // May need to GET_STATUS
 
@@ -325,6 +435,13 @@ static void config_port_power_complete (tuh_xfer_t* xfer) {
 
   uint8_t const daddr = xfer->daddr;
   hub_interface_t* p_hub = get_hub_itf(daddr);
+
+#if defined(__XC8)
+  uint16_t const completed_port = tu_le16toh(xfer->setup->wIndex);
+  if (completed_port >= 1u && completed_port <= 4u) {
+    usbh_xc8_hub_trace[HUB_TRACE_PORT1 + completed_port - 1u] = p_hub->ep_in;
+  }
+#endif
 
   if (xfer->setup->wIndex == p_hub->bNbrPorts) {
     // All ports are power -> queue notification status endpoint and
@@ -358,6 +475,9 @@ static void process_new_status(tuh_xfer_t* xfer);
 bool hub_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t result, uint32_t xferred_bytes) {
   (void) xferred_bytes;
   (void) ep_addr;
+#if defined(__XC8)
+  if (usbh_xc8_hub_cb_calls != 0xff) { usbh_xc8_hub_cb_calls++; }
+#endif
 
   bool processed = false; // true if new status is processed
 
@@ -365,6 +485,9 @@ bool hub_xfer_cb(uint8_t daddr, uint8_t ep_addr, xfer_result_t result, uint32_t 
     hub_interface_t* p_hub = get_hub_itf(daddr);
     hub_epbuf_t *p_epbuf = get_hub_epbuf(daddr);
     const uint8_t status_change = p_epbuf->status_change[0];
+#if defined(__XC8)
+    usbh_xc8_hub_status_change = status_change;
+#endif
     TU_LOG_DRV("  Hub Status Change = 0x%02X\r\n", status_change);
 
     if (status_change == 0) {

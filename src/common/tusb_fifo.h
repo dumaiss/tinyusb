@@ -107,10 +107,16 @@ typedef struct {
   uint8_t *buffer;              // buffer pointer
   uint16_t depth;               // max items
 
+#if defined(__XC8)
+  // XC8 accepts only integral types no wider than 8 bits as bit-field bases.
+  uint16_t item_size;
+  bool overwritable;
+#else
   struct TU_ATTR_PACKED {
     uint16_t item_size    : 15; // size of each item
     bool     overwritable : 1;  // ovwerwritable when full
   };
+#endif
 
   volatile uint16_t wr_idx;     // write index
   volatile uint16_t rd_idx;     // read index
