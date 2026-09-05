@@ -66,10 +66,10 @@ CFG_TUH_MEM_SECTION static hub_epbuf_t hub_epbufs[CFG_TUH_HUB];
 // tuh_edpt_open() argument area.  Preserve the byte needed after that call in
 // initialized, dedicated storage; USB host service is foreground-only here.
 // This byte is also exported as the descriptor-side bring-up breadcrumb.
-uint8_t usbh_xc8_hub_open_ep = 0xff;
+uint8_t xc8_saved_hub_ep = 0xff;
 // hub_open()'s dev_addr does not survive the nested tuh_edpt_open() call; see
 // the restore in hub_open() for what that costs.
-uint8_t usbh_xc8_hub_open_daddr = 0xff;
+uint8_t xc8_saved_hub_daddr = 0xff;
 // The status poll ran once and the endpoint is IDLE, so the re-arm never
 // happened.  hub_xfer_cb() re-arms on every path, so the question is whether it
 // is being reached at all -- i.e. whether the completion is dispatched to this
@@ -289,9 +289,9 @@ bool hub_open(uint8_t rhport, uint8_t dev_addr, tusb_desc_interface_t const *itf
   TU_ASSERT(TUSB_DESC_ENDPOINT  == desc_ep->bDescriptorType &&
             TUSB_XFER_INTERRUPT == desc_ep->bmAttributes.xfer, 0);
 #if defined(__XC8)
-  usbh_xc8_hub_open_ep = desc_ep->bEndpointAddress;
+  xc8_saved_hub_ep = desc_ep->bEndpointAddress;
   usbh_xc8_hub_trace[HUB_TRACE_PARSED_EP] = desc_ep->bEndpointAddress;
-  usbh_xc8_hub_open_daddr = dev_addr;
+  xc8_saved_hub_daddr = dev_addr;
 #endif
   TU_ASSERT(tuh_edpt_open(dev_addr, desc_ep));
 
@@ -305,7 +305,7 @@ bool hub_open(uint8_t rhport, uint8_t dev_addr, tusb_desc_interface_t const *itf
   // repair from dedicated storage.  USB host service is foreground-only on this
   // port, so one static is sufficient.
   usbh_xc8_hub_trace[HUB_TRACE_OPEN_DADDR_POST] = dev_addr;
-  dev_addr = usbh_xc8_hub_open_daddr;
+  dev_addr = xc8_saved_hub_daddr;
 #endif
 
   hub_interface_t* p_hub = get_hub_itf(dev_addr);
@@ -315,7 +315,7 @@ bool hub_open(uint8_t rhport, uint8_t dev_addr, tusb_desc_interface_t const *itf
 #endif
   p_hub->itf_num = itf_desc->bInterfaceNumber;
 #if defined(__XC8)
-  p_hub->ep_in = usbh_xc8_hub_open_ep;
+  p_hub->ep_in = xc8_saved_hub_ep;
   usbh_xc8_hub_state_after_open = p_hub->ep_in;
   usbh_xc8_hub_trace[HUB_TRACE_AFTER_OPEN] = p_hub->ep_in;
 #else

@@ -87,16 +87,16 @@ uint8_t usbh_xc8_hid_open_calls = 0;
 // Endpoint address and max packet size captured BEFORE the nested
 // tuh_edpt_open() call in hidh_open().  Dedicated storage, not locals: a local
 // lives in exactly the memory this defect overwrites.
-uint8_t  usbh_xc8_hid_ep_addr = 0xff;
-uint8_t  usbh_xc8_hid_ep_mps = 0;   // uint8: a HID interrupt ep is at most 64
+uint8_t  xc8_saved_hid_ep_addr = 0xff;
+uint8_t  xc8_saved_hid_ep_mps = 0;   // uint8: a HID interrupt ep is at most 64
 uint8_t  usbh_xc8_hid_epin_after = 0xff;  // p_hid->epin_size read back after the write
 uint8_t  usbh_xc8_hid_ep_in_after = 0xff; // actual p_hid->ep_in after the write
 // hidh_open() keeps p_hid live across tuh_edpt_open(), whose MAX3421E call
 // chain overlaps that automatic pointer under XC8's static-auto allocator.
 // Keep the real object address in initialized, dedicated storage instead.
 // USB host service is foreground-only on this port.
-static hidh_interface_t* usbh_xc8_hid_open_itf = _hidh_itf;
-static uint8_t const* usbh_xc8_hid_next_desc = (uint8_t const*) _hidh_itf;
+static hidh_interface_t* xc8_saved_hid_itf = _hidh_itf;
+static uint8_t const* xc8_saved_hid_next_desc = (uint8_t const*) _hidh_itf;
 static uint8_t usbh_xc8_hid_report_type = 0xff;
 static uint8_t usbh_xc8_hid_report_len_lo = 0xff;
 static uint8_t usbh_xc8_hid_report_len_hi = 0xff;
@@ -619,7 +619,7 @@ bool hidh_open(uint8_t rhport, uint8_t daddr, tusb_desc_interface_t const* desc_
   hidh_interface_t* p_hid = find_new_itf();
   TU_ASSERT(p_hid); // not enough interface, try to increase CFG_TUH_HID
 #if defined(__XC8)
-  usbh_xc8_hid_open_itf = p_hid;
+  xc8_saved_hid_itf = p_hid;
 #endif
   p_hid->daddr = daddr;
 
@@ -640,7 +640,7 @@ bool hidh_open(uint8_t rhport, uint8_t daddr, tusb_desc_interface_t const* desc_
     // tusb_desc_endpoint_t: bEndpointAddress 2, wMaxPacketSize 4..5 (LE).
     {
       uint8_t const* const epb = (uint8_t const*) desc_ep;
-      usbh_xc8_hid_ep_addr = epb[2];
+      xc8_saved_hid_ep_addr = epb[2];
       usbh_xc8_hid_ep_mps_lo = epb[4];
       usbh_xc8_hid_ep_mps_hi = epb[5];
       // Single byte, no shift, no mask, no 16-bit static.  Level 58 showed the
@@ -648,14 +648,14 @@ bool hidh_open(uint8_t rhport, uint8_t daddr, tusb_desc_interface_t const* desc_
       // them still produced a zero epin_size, so the arithmetic and not the
       // read is the remaining suspect.  A HID interrupt endpoint is at most 64
       // bytes, so the high byte cannot carry information here.
-      usbh_xc8_hid_ep_mps = epb[4];
-      if (usbh_xc8_hid_ep_mps == 0u || usbh_xc8_hid_ep_mps > 64u) {
-        usbh_xc8_hid_ep_mps = 8u;   // boot protocol report size
+      xc8_saved_hid_ep_mps = epb[4];
+      if (xc8_saved_hid_ep_mps == 0u || xc8_saved_hid_ep_mps > 64u) {
+        xc8_saved_hid_ep_mps = 8u;   // boot protocol report size
       }
       // p_desc/desc_ep are in the same overwritten COMRAM tail.  Preserve the
       // next descriptor as well so a multi-endpoint HID interface remains
       // iterable after the nested call.
-      usbh_xc8_hid_next_desc = epb + epb[0];
+      xc8_saved_hid_next_desc = epb + epb[0];
     }
 #endif
     TU_ASSERT(tuh_edpt_open(daddr, desc_ep));
@@ -666,18 +666,18 @@ bool hidh_open(uint8_t rhport, uint8_t daddr, tusb_desc_interface_t const* desc_
     // low byte of p_hid, so the old code stored endpoint state into a wrong
     // object and then read the same wrong object back.  Restore before the
     // first post-call dereference.
-    p_hid = usbh_xc8_hid_open_itf;
-    if (usbh_xc8_hid_ep_addr & 0x80u) {
-      p_hid->ep_in = usbh_xc8_hid_ep_addr;
-      p_hid->epin_size = usbh_xc8_hid_ep_mps;
+    p_hid = xc8_saved_hid_itf;
+    if (xc8_saved_hid_ep_addr & 0x80u) {
+      p_hid->ep_in = xc8_saved_hid_ep_addr;
+      p_hid->epin_size = xc8_saved_hid_ep_mps;
       // Read the actual retained object straight back.  Level 59's readback
       // used the already-damaged p_hid and therefore only proved that a write
       // landed in the wrong object.
       usbh_xc8_hid_ep_in_after = p_hid->ep_in;
       usbh_xc8_hid_epin_after = (uint8_t) p_hid->epin_size;
     } else {
-      p_hid->ep_out = usbh_xc8_hid_ep_addr;
-      p_hid->epout_size = usbh_xc8_hid_ep_mps;
+      p_hid->ep_out = xc8_saved_hid_ep_addr;
+      p_hid->epout_size = xc8_saved_hid_ep_mps;
     }
 #else
     if (tu_edpt_dir(desc_ep->bEndpointAddress) == TUSB_DIR_IN) {
@@ -690,7 +690,7 @@ bool hidh_open(uint8_t rhport, uint8_t daddr, tusb_desc_interface_t const* desc_
 #endif
 
 #if defined(__XC8)
-    p_desc = usbh_xc8_hid_next_desc;
+    p_desc = xc8_saved_hid_next_desc;
 #else
     p_desc = tu_desc_next(p_desc);
 #endif
@@ -698,7 +698,7 @@ bool hidh_open(uint8_t rhport, uint8_t daddr, tusb_desc_interface_t const* desc_
   }
 
 #if defined(__XC8)
-  p_hid = usbh_xc8_hid_open_itf;
+  p_hid = xc8_saved_hid_itf;
 #endif
   p_hid->itf_num = desc_itf->bInterfaceNumber;
 

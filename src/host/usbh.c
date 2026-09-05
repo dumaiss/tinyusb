@@ -147,7 +147,7 @@ uint8_t  usbh_xc8_mountcb_calls = 0;
 // Saved as a pointer, not an integer: XC8 cannot codegen pointer<->uintptr_t
 // casts here, and a local would be just as exposed to the overlay this guards
 // against.
-static tusb_desc_interface_t const* usbh_xc8_itf_save;
+static tusb_desc_interface_t const* xc8_saved_itf;
 uint8_t usbh_xc8_enum_state = 0xff;
 uint8_t usbh_xc8_enum_fails = 0;
 
@@ -1982,15 +1982,15 @@ static bool enum_parse_configuration_desc(uint8_t dev_addr, tusb_desc_configurat
     // written and every completion for that endpoint is later discarded by
     // get_driver(0xFF).  Restored after every open, because a failing driver
     // can damage it just as easily as the succeeding one.
-    usbh_xc8_itf_save = desc_itf;
+    xc8_saved_itf = desc_itf;
 #endif
     for (uint8_t drv_id = 0; drv_id < TOTAL_DRIVER_COUNT; drv_id++) {
       usbh_class_driver_t const * driver = get_driver(drv_id);
       bool xc8_opened = (driver && driver->open(dev->bus_info.rhport, dev_addr, desc_itf, drv_len));
 #if defined(__XC8)
-      if (desc_itf != usbh_xc8_itf_save) {
+      if (desc_itf != xc8_saved_itf) {
         usbh_xc8_itf_clobbered = 1;      // observed
-        desc_itf = usbh_xc8_itf_save;    // repaired
+        desc_itf = xc8_saved_itf;    // repaired
       }
 #endif
       if (xc8_opened) {
