@@ -100,6 +100,10 @@ static uint8_t const* xc8_saved_hid_next_desc = (uint8_t const*) _hidh_itf;
 static uint8_t usbh_xc8_hid_report_type = 0xff;
 static uint8_t usbh_xc8_hid_report_len_lo = 0xff;
 static uint8_t usbh_xc8_hid_report_len_hi = 0xff;
+// bInterfaceNumber, captured on entry: desc_itf is overwritten by the nested
+// endpoint open, so a second interface (a dongle's mouse) was stored under the
+// wrong number and its set-config lookup failed.
+static uint8_t xc8_saved_hid_itf_num;
 // Who clears _hidh_itf between open and the first arm?  hidh_init() and
 // hidh_close() are the only two callers of tu_memclr on it.  Packed: high
 // nibble = init calls, low nibble = close calls.
@@ -614,6 +618,8 @@ bool hidh_open(uint8_t rhport, uint8_t daddr, tusb_desc_interface_t const* desc_
     usbh_xc8_hid_report_len_lo = hidb[7];
     usbh_xc8_hid_report_len_hi = hidb[8];
   }
+  // tusb_desc_interface_t: bInterfaceNumber at offset 2.
+  xc8_saved_hid_itf_num = ((uint8_t const*) desc_itf)[2];
 #endif
 
   hidh_interface_t* p_hid = find_new_itf();
@@ -699,8 +705,10 @@ bool hidh_open(uint8_t rhport, uint8_t daddr, tusb_desc_interface_t const* desc_
 
 #if defined(__XC8)
   p_hid = xc8_saved_hid_itf;
-#endif
+  p_hid->itf_num = xc8_saved_hid_itf_num;
+#else
   p_hid->itf_num = desc_itf->bInterfaceNumber;
+#endif
 
   // Assume bNumDescriptors = 1
 #if defined(__XC8)
